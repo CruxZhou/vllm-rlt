@@ -94,6 +94,62 @@ def test_mhc_routes_and_merges_bf16_with_fp32_parameters():
         torch.testing.assert_close(router.merge(residual, branch, post, mix), expected)
 
 
+@pytest.mark.gpu
+@pytest.mark.parametrize("tokens", (1, 33))
+def test_cuda_mhc_matches_torch_reference(tokens):
+    pytest.importorskip("vllm")
+    from vllm_rlt.models.sensenova import _MHCRouter
+
+    with torch.inference_mode():
+        rng = torch.Generator().manual_seed(0)
+        router = _MHCRouter(128, {"streams": 2, "iterations": 20, "fixed_identity": False})
+        router.weight.copy_(torch.randn(router.weight.shape, generator=rng) * 0.1)
+        router.bias.copy_(torch.randn(router.bias.shape, generator=rng))
+        residual = torch.randn((tokens, 2, 128), generator=rng).bfloat16()
+        expected = router(residual)
+        branch, post, mix = router.cuda()(residual.cuda())
+        torch.testing.assert_close(branch.cpu(), expected[0])
+        torch.testing.assert_close(post.cpu(), expected[1], atol=2e-6, rtol=2e-6)
+        torch.testing.assert_close(mix.cpu(), expected[2], atol=2e-6, rtol=2e-6)
+        torch.testing.assert_close(
+            router.merge(residual.cuda(), branch, post, mix).cpu(),
+            router.merge(residual, *expected),
+            atol=0.02,
+            rtol=0.02,
+        )
+
+
+def test_hybrid_metadata_reused_only_for_matching_prepared_inputs(monkeypatch):
+    pytest.importorskip("vllm")
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
+
+    from vllm_rlt.models.sensenova import _SenseNovaModelState
+    from vllm_rlt.worker.loop_execution import PreparedBatch
+
+    calls = []
+
+    def build(_state, batch, mode, tables, slots):
+        result = {"tables": tables}
+        calls.append(result)
+        return result
+
+    monkeypatch.setattr(MambaHybridModelState, "prepare_attn", build)
+    state = object.__new__(_SenseNovaModelState)
+    mode = CUDAGraphMode.NONE
+    batch, tables, slots, new_tables = object(), object(), object(), object()
+    step = LoopExecution(LoopOp.PRELUDE, (), {}, {})
+    step.prepared_batch = PreparedBatch((), SimpleNamespace(cg_mode=mode), batch, (tables, slots))
+    token = loop_execution.set(step)
+    try:
+        first = state.prepare_attn(batch, mode, tables, slots)
+        assert state.prepare_attn(batch, mode, tables, slots) is first
+        assert state.prepare_attn(batch, mode, new_tables, slots) is not first
+        assert len(calls) == 2
+    finally:
+        loop_execution.reset(token)
+
+
 def test_chunked_prefill_and_decode_keep_one_recurrent_state_per_request(
     checkpoint_config, scheduler_factory
 ):

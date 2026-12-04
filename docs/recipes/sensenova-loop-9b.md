@@ -12,9 +12,10 @@ residual streams are reduced at the end of each Core pass.
 | --- | --- |
 | Software | vLLM `0.35.0rc0` and its compatible CUDA build |
 | Checkpoint | `sensenova/SenseNova-Loop-9B` at `ca05fa026b14e19a897afaa0c38d07809e84aabb` |
-| Device target | One RTX 5090, BF16 weights and attention KV, FP32 GDN SSM state |
+| Device | One RTX 5090 32 GB, driver 610.43.02, PyTorch 2.14.0+cu132 |
+| Cache | BF16 attention KV, FP32 GDN SSM state, LBNHC layout, 12 GiB budget and 177,493 reported cache tokens |
 | Execution | Eager, synchronous, hybrid KV cache, chunked prefill enabled |
-| Qualification pending | Real checkpoint load, GPU token and logprob parity, concurrency and cache lifecycle, W1–W7 |
+| GPU operators | Triton full attention, FlashInfer GDN prefill and the SenseNova Triton mHC kernels |
 | Outside this adapter | Image/video inputs, request-level depth, early exit, CUDA Graphs, prefix caching, speculation, quantized weights, offload, and multi-GPU |
 
 CPU coverage checks config loading and architecture registration, the expanded
@@ -36,6 +37,7 @@ common=(
   --enforce-eager --no-async-scheduling --enable-chunked-prefill
   --no-enable-prefix-caching --attention-backend TRITON_ATTN
   --max-model-len 8192 --max-num-batched-tokens 512 --max-num-seqs 32
+  --kv-cache-memory-bytes 12884901888
 )
 vllm-rlt serve "${common[@]}" --rlt-trace-steps
 ```
@@ -66,18 +68,37 @@ python benchmarks/compare-sensenova.py http://127.0.0.1:8000 "$MODEL" artifacts/
 ```
 
 The comparison stores exact prompt and generated token IDs plus sampled-token
-logprobs for serial and concurrent requests. The long prompt crosses the
+logprobs for serial requests, a four-prompt batch in one HTTP request, and
+independent concurrent requests. The long prompt crosses the
 512-token prefill boundary. Rerun both engines with a 4,096-token batch budget
 to compare whole and chunked prefill at the same depth. For cache lifecycle
 qualification, also exercise abort/re-admission and forced KV preemption,
 then compare the replayed tokens with an uninterrupted request. Inspect the
 RLT trace for Prelude, Core depth 0, Core depth 1 and Coda for each span.
 
-Cross-check the architecture against the [official Transformers reference](https://huggingface.co/sensenova/SenseNova-Loop-9B/blob/main/modeling_sensenova_loop.py)
-or [native vLLM implementation](https://github.com/vllm-project/vllm/pull/64832)
-at full depth. The stock-worker comparison above isolates the engine path
-with identical model code. Independent reference outputs are still needed
-to qualify the model math and weight loading.
+On the RTX 5090, the stock-worker comparison produced identical token IDs and
+sampled-token logprobs for four prompts across all three modes at the
+512-token batch limit. Independent HTTP arrivals can change active batch
+shapes and shift a near-tied greedy token. The comparison reports that case
+and uses the single HTTP batch for the controlled comparison. The controlled
+run matched all 192 generated token
+IDs from the official BF16 Transformers 5.18.0 CPU reference, with a maximum
+absolute sampled-token logprob difference of 0.130. The reference ran with
+PyTorch attention and GDN kernels. [Official Transformers implementation](https://huggingface.co/sensenova/SenseNova-Loop-9B/blob/main/modeling_sensenova_loop.py)
+
+With the 4,096-token budget, the 1,604-token prompt ran as a single prefill.
+All four serial RLT completions stayed token-identical to the 512-token
+budget and matched the 4,096-token stock-worker logprobs exactly. RLT also
+preserved the four batched and concurrent token sequences across the two
+budgets. In the 4,096-token stock-worker batch, the Chinese prompt diverged
+at generated token 10. Cross-engine batched parity at that budget remains open.
+
+Disconnecting a streaming client after the first token allowed a request with
+the same external ID to run again with the original output. Resetting the KV
+cache with a second request still running forced it to replay from position 0.
+The trace showed the first sampled token included in the replay and the final
+16-token sequence matched the uninterrupted request. This exercises forced
+cache replay through the development endpoint.
 
 ## Benchmark Reproduction
 
@@ -86,30 +107,60 @@ software, request limits, warmed kernels, operators, graph settings, and KV
 capacity. Disable `--rlt-trace-steps` for measurement. Set the same
 `--kv-cache-memory-bytes` after checking what can fit both engines. Record the
 effective full-attention and GDN backends, cache dtypes and usable capacity,
-driver and CUDA versions, and all server flags. The adapter currently uses
-PyTorch operations for mHC. The native PR uses dedicated Triton mHC kernels.
-Align those paths before using that PR as the performance baseline.
+driver and CUDA versions, and all server flags. The SenseNova Triton mHC
+kernels come from vLLM PR #64832 at `202d66c68932`. The two benchmark arms
+use the same adapter on the pinned vLLM stack. The native arm uses vLLM's
+standard scheduler and worker and performs the entire forward in one step.
+[Native PR](https://github.com/vllm-project/vllm/pull/64832)
 
 ```bash
-# Set this to the same frozen corpus for W6 and W7 in both arms.
-export RLT_SHAREGPT_PATH=/path/to/sharegpt.json
-bash benchmarks/run-sensenova-serving.sh native http://127.0.0.1:8000 "$MODEL"
+workloads=artifacts/sensenova-workloads.json
+results=artifacts/sensenova-bench
+python benchmarks/sensenova-serving.py "$MODEL" "$workloads" freeze \
+  --sharegpt /path/to/ShareGPT_V3_unfiltered_cleaned_split.json
+python benchmarks/sensenova-serving.py "$MODEL" "$workloads" run \
+  native http://127.0.0.1:8000 "$results"
 # Restart the server with RLT and the same effective runtime settings.
-bash benchmarks/run-sensenova-serving.sh rlt-full http://127.0.0.1:8000 "$MODEL"
-# An optional fourth argument selects a single case, for example W1-C1-N8.
+python benchmarks/sensenova-serving.py "$MODEL" "$workloads" run \
+  rlt-full http://127.0.0.1:8000 "$results"
+python benchmarks/sensenova-serving.py "$MODEL" "$workloads" summarize "$results"
 ```
 
-The script covers the 14 RFC workload configurations with a fixed seed, warmups
-and three measured runs per arm. For W6 and W7, record the corpus SHA-256 and
-verify that the sampled 256-request workload and ordering match in both arms.
-Keep the raw result JSON and failed request counts. If a workload exhausts
-capacity, record it and rerun only after aligning both arms at the new capacity.
+The script freezes exact synthetic token lengths and 256 distinct ShareGPT
+prompts. Its replay uses one full-length warmup and three measured runs per arm
+on each of the 14 workloads. The two ShareGPT request counts use prefixes of the
+same ordered tokenized list. The source SHA-256 is checked before tokenization
+and the frozen workload SHA-256 is written into every result. The frozen file
+used on the RTX 5090 had SHA-256
+`96e78905446197d335fdb6a53ceca17bd2e9266731db28c9d3452dba9593f07c`.
+[ShareGPT source](https://huggingface.co/datasets/anon8231489123/ShareGPT_Vicuna_unfiltered/blob/main/ShareGPT_V3_unfiltered_cleaned_split.json)
 
-| Required measurement | Fixed-depth gate for each case | RTX 5090 results |
-| --- | --- | --- |
-| Median output throughput | RLT / native ≥ 0.95 | Pending |
-| Median per-run TTFT P50 and P95 | Native / RLT ≥ 0.95 for both | Pending |
-| Median per-run TPOT P50 and P95 | Native / RLT ≥ 0.95 for both | Pending |
-| Variable-depth throughput and quality | N/A for this fixed-depth checkpoint | N/A |
+### RTX 5090 results
+
+Each row reports medians across three runs per arm. Throughput ratios use
+RLT / native. Latency ratios use native / RLT. Qualification requires each of
+the five ratios to reach 95% in every workload.
+
+| Case | Native tok/s | RLT tok/s | Throughput | TTFT P50 / P95 | TPOT P50 / P95 | Gate |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| W1-C1-N8 | 16.50 | 16.10 | 97.6% | 96.8% / 96.3% | 97.5% / 97.7% | Pass |
+| W2-C32-N64 | 466.41 | 445.04 | 95.4% | 75.1% / 99.8% | 96.3% / 94.9% | Fail |
+| W3-C4-N8 | 49.95 | 48.64 | 97.4% | 80.2% / 96.2% | 99.7% / 96.7% | Fail |
+| W3-C16-N32 | 124.55 | 115.23 | 92.5% | 33.7% / 96.1% | 96.7% / 86.3% | Fail |
+| W4-C32-N64 | 142.76 | 143.53 | 100.5% | 256.6% / 99.3% | 61.2% / 60.3% | Fail |
+
+Before reusing attention metadata across identical prepared batches, W1
+reached 15.64 tok/s with 63.70 ms median TPOT. Reuse moved this to 16.10 tok/s
+and approximately 62 ms, with the same Triton mHC and GDN paths. W4 reaches
+parity in throughput while TTFT and TPOT move in opposite directions. Full
+fixed-depth performance qualification remains open. Nine workload variants
+still require paired measurements. Request-level variable depth is N/A for
+this checkpoint.
+
+Two separate PyTorch profiler captures recorded three rounds of four forwards
+on the short probe. The ops-only and full traces each contained 8,907 CUDA
+kernel events. In the ops-only capture, matrix multiplications accounted for
+51.1 ms of 63.5 ms of summed self CUDA time. The fused mHC Sinkhorn kernel
+accounted for 1.14 ms. Treat time in this profiled probe as diagnostic data.
 
 [RFC acceptance criteria](https://github.com/InferMatrixLab/vllm-rlt/issues/236#4-performance-acceptance-criteria)

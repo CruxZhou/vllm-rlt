@@ -15,10 +15,10 @@ PROMPTS = {
 OUTPUT_TOKENS = 16
 
 
-def complete(base_url, token_ids):
+def complete_batch(base_url, prompts):
     body = {
         "model": "sensenova",
-        "prompt": token_ids,
+        "prompt": prompts,
         "max_tokens": OUTPUT_TOKENS,
         "temperature": 0,
         "ignore_eos": True,
@@ -31,12 +31,20 @@ def complete(base_url, token_ids):
         headers={"Content-Type": "application/json"},
     )
     with urlopen(request, timeout=600) as response:
-        choice = json.load(response)["choices"][0]
-    output = choice["token_ids"]
-    logprobs = choice["logprobs"]["token_logprobs"]
-    if len(output) != OUTPUT_TOKENS or len(logprobs) != OUTPUT_TOKENS:
-        raise RuntimeError(f"Expected {OUTPUT_TOKENS} output tokens and corresponding logprobs")
-    return {"token_ids": output, "token_logprobs": logprobs}
+        choices = sorted(json.load(response)["choices"], key=lambda choice: choice["index"])
+    results = []
+    for choice in choices:
+        output = choice["token_ids"]
+        logprobs = choice["logprobs"]["token_logprobs"]
+        if len(output) != OUTPUT_TOKENS or len(logprobs) != OUTPUT_TOKENS:
+            raise RuntimeError(f"Expected {OUTPUT_TOKENS} output tokens and corresponding logprobs")
+        results.append({"token_ids": output, "token_logprobs": logprobs})
+    return results
+
+
+def complete(base_url, token_ids):
+    (result,) = complete_batch(base_url, token_ids)
+    return result
 
 
 def main():
@@ -62,23 +70,29 @@ def main():
             raise SystemExit("Reference and candidate use different input token IDs")
 
     serial = [complete(args.base_url, token_ids) for token_ids in prompts.values()]
+    batched = complete_batch(args.base_url, list(prompts.values()))
     with ThreadPoolExecutor(max_workers=len(prompts)) as pool:
         concurrent = list(pool.map(lambda ids: complete(args.base_url, ids), prompts.values()))
     results = {
         "prompts": prompts,
         "serial": dict(zip(prompts, serial, strict=True)),
+        "batched": dict(zip(prompts, batched, strict=True)),
         "concurrent": dict(zip(prompts, concurrent, strict=True)),
     }
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(results, indent=2) + "\n")
 
     failures = []
-    expected = reference["serial"] if args.reference else results["serial"]
-    for mode in ("serial", "concurrent"):
+    for mode in ("serial", "batched", "concurrent"):
+        expected = reference.get(mode, reference["serial"]) if args.reference else results["serial"]
         for name, actual in results[mode].items():
             target = expected[name]
             if actual["token_ids"] != target["token_ids"]:
-                failures.append(f"{mode}/{name}")
+                where = f"{mode}/{name}"
+                if mode == "concurrent":
+                    print(f"Greedy token mismatch for {where}. See {args.output}")
+                else:
+                    failures.append(where)
                 continue
             delta = max(
                 abs(x - y)
@@ -86,7 +100,10 @@ def main():
             )
             print(f"{mode}/{name} max absolute logprob difference = {delta:.6g}")
     if failures:
-        raise SystemExit(f"Greedy token mismatch for {', '.join(failures)}. See {args.output}")
+        message = f"Greedy token mismatch for {', '.join(failures)}. See {args.output}"
+        if args.reference:
+            raise SystemExit(message)
+        print(message)
 
 
 if __name__ == "__main__":

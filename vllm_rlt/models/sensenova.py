@@ -18,9 +18,37 @@ from vllm.model_executor.models.qwen3_5 import (
     Qwen3_5RMSNorm,
 )
 from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper, maybe_prefix
+from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 
 from vllm_rlt.core.loop_types import LoopOp
+from vllm_rlt.models import sensenova_mhc_kernels
 from vllm_rlt.worker.loop_execution import loop_execution
+
+
+class _SenseNovaModelState(MambaHybridModelState):
+    def prepare_attn(
+        self, input_batch, cudagraph_mode, block_tables, slot_mappings, *args, **kwargs
+    ):
+        step = loop_execution.get()
+        prepared = step.prepared_batch if step is not None else None
+        if (
+            prepared is None
+            or prepared.input_batch is not input_batch
+            or prepared.descriptor.cg_mode is not cudagraph_mode
+            or prepared.attn_inputs is None
+            or prepared.attn_inputs[0] is not block_tables
+            or prepared.attn_inputs[1] is not slot_mappings
+        ):
+            return super().prepare_attn(
+                input_batch, cudagraph_mode, block_tables, slot_mappings, *args, **kwargs
+            )
+        # Eager GDN and full attention use the same query and block geometry at
+        # every stage. Each visit writes only its own layer's cache storage.
+        if prepared.attn_metadata is None:
+            prepared.attn_metadata = super().prepare_attn(
+                input_batch, cudagraph_mode, block_tables, slot_mappings, *args, **kwargs
+            )
+        return prepared.attn_metadata
 
 
 class _MHCRouter(nn.Module):
@@ -38,9 +66,15 @@ class _MHCRouter(nn.Module):
         self.bias = nn.Parameter(torch.empty(size, dtype=torch.float32), requires_grad=False)
 
     def forward(self, residual):
-        flat = residual.flatten(-2).float()
-        norm = flat * torch.rsqrt(flat.square().mean(dim=-1, keepdim=True) + 1e-6)
-        logits = F.linear(norm, self.weight, self.bias)
+        if residual.is_cuda:
+            norm = sensenova_mhc_kernels.mhc_rmsnorm_triton(residual)
+        else:
+            flat = residual.flatten(-2).float()
+            norm = flat * torch.rsqrt(flat.square().mean(dim=-1, keepdim=True) + 1e-6)
+        if residual.is_cuda and residual.shape[0] <= 32:
+            logits = sensenova_mhc_kernels.mhc_project_triton(norm, self.weight, self.bias)
+        else:
+            logits = F.linear(norm, self.weight, self.bias)
         streams = self.streams
         pre = logits[..., :streams].sigmoid().to(residual.dtype)
         post = 2 * logits[..., streams : 2 * streams].sigmoid()
@@ -48,15 +82,25 @@ class _MHCRouter(nn.Module):
             mix = torch.eye(streams, device=residual.device, dtype=torch.float32)
         else:
             mix = logits[..., 2 * streams :].unflatten(-1, (streams, streams))
-            for _ in range(self.iterations):
-                mix = mix - mix.logsumexp(-1, keepdim=True)
-                mix = mix - mix.logsumexp(-2, keepdim=True)
-            mix = mix.exp()
-        branch = (pre.unsqueeze(-2) @ residual).squeeze(-2)
+            if residual.is_cuda:
+                mix = sensenova_mhc_kernels.mhc_log_sinkhorn_triton(mix, self.iterations)
+            else:
+                for _ in range(self.iterations):
+                    mix = mix - mix.logsumexp(-1, keepdim=True)
+                    mix = mix - mix.logsumexp(-2, keepdim=True)
+                mix = mix.exp()
+        if residual.is_cuda and residual.dtype == torch.bfloat16:
+            from vllm.model_executor.kernels.mhc.triton import hc_collapse_triton
+
+            branch = hc_collapse_triton(residual, pre.float())
+        else:
+            branch = (pre.unsqueeze(-2) @ residual).squeeze(-2)
         return branch * self.pre_scale, post, mix
 
     @staticmethod
     def merge(residual, branch, post, mix):
+        if residual.is_cuda and residual.dtype == torch.bfloat16:
+            return sensenova_mhc_kernels.mhc_merge_triton(residual, branch, post, mix)
         mixed = mix.to(residual.dtype) @ residual
         update = post.to(branch.dtype).unsqueeze(-1) * branch.unsqueeze(-2)
         return mixed + update
@@ -148,6 +192,10 @@ class LoopSenseNovaForConditionalGeneration(nn.Module, HasInnerState, IsHybrid, 
     get_mamba_state_copy_func = Qwen3_5ForCausalLMBase.get_mamba_state_copy_func
     get_mrope_input_positions = Qwen3_5ForCausalLMBase.get_mrope_input_positions
     compute_logits = Qwen3_5ForCausalLMBase.compute_logits
+
+    @staticmethod
+    def get_model_state_cls():
+        return _SenseNovaModelState
 
     def __init__(self, *, vllm_config, prefix=""):
         super().__init__()
