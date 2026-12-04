@@ -12,6 +12,7 @@ chosen loop depth.
 | Inkling-2 Mini VarLoop | [thinkingmachines/TML-d24-varloop-research](https://huggingface.co/thinkingmachines/TML-d24-varloop-research) | NVIDIA CUDA, smoke-tested on B300 | Three by default, configurable per request |
 | Ouro-1.4B | [ByteDance/Ouro-1.4B](https://huggingface.co/ByteDance/Ouro-1.4B) | NVIDIA CUDA, synchronous eager recipe | Four by default, fixed budget or learned exit on decode |
 | Nemotron-Labs-Dory1.0-4B | [nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16) | NVIDIA CUDA, single-GPU eager correctness scope | Two by default, fixed configured depth |
+| SenseNova-Loop-9B | [sensenova/SenseNova-Loop-9B](https://huggingface.co/sensenova/SenseNova-Loop-9B) | [Single-GPU CUDA text recipe](recipes/sensenova-loop-9b.md) | Two fixed passes |
 
 ## Adaptive Computation
 
