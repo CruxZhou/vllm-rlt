@@ -150,6 +150,29 @@ def test_hybrid_metadata_reused_only_for_matching_prepared_inputs(monkeypatch):
         loop_execution.reset(token)
 
 
+def test_graph_reuses_only_triton_builder_scratch():
+    pytest.importorskip("vllm")
+    from vllm.v1.attention.backends.triton_attn import TritonAttentionMetadataBuilder
+
+    from vllm_rlt.models.sensenova import _SenseNovaGraphCapture
+
+    def builder_with_scratch(builder):
+        builder.softmax_segm_output = torch.empty(4)
+        builder.softmax_segm_max = torch.empty(4)
+        builder.softmax_segm_expsum = torch.empty(4)
+        return builder
+
+    triton_builder = builder_with_scratch(object.__new__(TritonAttentionMetadataBuilder))
+    other_builder = builder_with_scratch(SimpleNamespace())
+    groups = [
+        [SimpleNamespace(get_metadata_builder=lambda: triton_builder)],
+        [SimpleNamespace(get_metadata_builder=lambda: other_builder)],
+    ]
+    assert _SenseNovaGraphCapture(groups).persistent_metadata_storage() == {
+        tensor.untyped_storage().data_ptr() for tensor in vars(triton_builder).values()
+    }
+
+
 @pytest.mark.parametrize("async_scheduling", (False, True))
 def test_chunked_prefill_and_decode_keep_one_recurrent_state_per_request(
     checkpoint_config, scheduler_factory, async_scheduling

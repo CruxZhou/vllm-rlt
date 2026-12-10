@@ -19,6 +19,7 @@ from vllm.model_executor.models.qwen3_5 import (
     Qwen3_5RMSNorm,
 )
 from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper, maybe_prefix
+from vllm.v1.attention.backends.triton_attn import TritonAttentionMetadataBuilder
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 
 from vllm_rlt.core.loop_types import LoopOp
@@ -29,7 +30,7 @@ from vllm_rlt.worker.loop_execution import loop_execution
 
 class _SenseNovaModelState(MambaHybridModelState):
     def create_loop_graph_capture(self, runner, *, has_prefill_shapes):
-        return DecodeOnlyLoopGraphCapture()
+        return _SenseNovaGraphCapture(runner.attn_groups)
 
     def prepare_attn(
         self, input_batch, cudagraph_mode, block_tables, slot_mappings, *args, **kwargs
@@ -54,6 +55,29 @@ class _SenseNovaModelState(MambaHybridModelState):
                 input_batch, cudagraph_mode, block_tables, slot_mappings, *args, **kwargs
             )
         return prepared.attn_metadata
+
+
+class _SenseNovaGraphCapture(DecodeOnlyLoopGraphCapture):
+    def __init__(self, attn_groups):
+        self.attn_groups = attn_groups
+
+    def persistent_metadata_storage(self) -> set[int]:
+        # The Triton builder owns this scratch for the lifetime of the KV cache.
+        # Each attention op produces and consumes it on the model stream.
+        storage = set()
+        for groups in self.attn_groups:
+            for group in groups:
+                builder = group.get_metadata_builder()
+                if isinstance(builder, TritonAttentionMetadataBuilder):
+                    storage.update(
+                        tensor.untyped_storage().data_ptr()
+                        for tensor in (
+                            builder.softmax_segm_output,
+                            builder.softmax_segm_max,
+                            builder.softmax_segm_expsum,
+                        )
+                    )
+        return storage
 
 
 class _MHCRouter(nn.Module):
