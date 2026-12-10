@@ -73,6 +73,22 @@ class LoopGraphCapture:
         return False
 
 
+class DecodeOnlyLoopGraphCapture:
+    """Capture ordinary full decode with the runner's standard metadata buffers."""
+
+    def persistent_metadata_storage(self) -> set[int]:
+        return set()
+
+    def piecewise_metadata(self, metadata, max_reqs, persistent_storage) -> GraphMetadata:
+        raise ValueError("This model only supports full decode CUDA Graphs")
+
+    def core_graph(self, tokens: int) -> None:
+        return None
+
+    def supports_verify(self, requests: int, query_len: int) -> bool:
+        return False
+
+
 @triton.jit
 def _copy_field(dst, src, index, n, tile: tl.constexpr):
     offset = index * tile + tl.arange(0, tile)
@@ -728,6 +744,11 @@ class LoopCudaGraphManager:
                     storage,
                 )
         try:
+            model_inputs = {
+                "input_ids": inputs.input_ids[:tokens],
+                "positions": inputs.positions[:tokens],
+                **runner.model_state.prepare_dummy_inputs(requests, tokens),
+            }
             with set_forward_context(
                 attn.attn_metadata,
                 runner.vllm_config,
@@ -761,10 +782,7 @@ class LoopCudaGraphManager:
                         step.ordered_spans = spans
                         context = loop_execution.set(step)
                         try:
-                            model(
-                                input_ids=inputs.input_ids[:tokens],
-                                positions=inputs.positions[:tokens],
-                            )
+                            model(**model_inputs)
                         finally:
                             loop_execution.reset(context)
         finally:

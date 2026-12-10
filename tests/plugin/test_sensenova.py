@@ -150,13 +150,16 @@ def test_hybrid_metadata_reused_only_for_matching_prepared_inputs(monkeypatch):
         loop_execution.reset(token)
 
 
+@pytest.mark.parametrize("async_scheduling", (False, True))
 def test_chunked_prefill_and_decode_keep_one_recurrent_state_per_request(
-    checkpoint_config, scheduler_factory
+    checkpoint_config, scheduler_factory, async_scheduling
 ):
     from vllm_rlt.models.sensenova_config import SenseNovaLoopConfig
 
     config = SenseNovaLoopConfig.from_dict(checkpoint_config)
-    scheduler = scheduler_factory(sensenova_config=config, long_prefill_token_threshold=4)
+    scheduler = scheduler_factory(
+        async_scheduling, sensenova_config=config, long_prefill_token_threshold=4
+    )
     first = request("first", prompt=[1] * 9, max_tokens=2)
     second = request("second", prompt=[2] * 9, max_tokens=2)
     scheduler.add_request(first)
@@ -231,9 +234,10 @@ def test_split_forward_reorders_request_state_and_loads_shared_weights(
     b = LoopSpan("b", 7, 2, 0, prefill=True)
     states = {}
 
-    def run(op, spans, order):
-        step = LoopExecution(op, spans, states, {})
+    def run(op, spans, order, *, graphs=None):
+        step = LoopExecution(op, spans, states, {}, graphs)
         step.ordered_spans = spans
+        step.is_uniform_decode = graphs is not None
         token = loop_execution.set(step)
         try:
             return model(tokens[order], positions[order])
@@ -247,4 +251,32 @@ def test_split_forward_reorders_request_state_and_loads_shared_weights(
         run(LoopOp.CORE, (LoopSpan("a", 0, 1, 1), LoopSpan("b", 7, 2, 1)), [0, 1, 2])
         actual = run(LoopOp.CODA, (a, b), [0, 1, 2])
         torch.testing.assert_close(actual, expected)
+        assert states == {"a": {}, "b": {}}
+
+        class DecodeGraphs:
+            full_decode_sizes = (1,)
+            warming_up = False
+
+            def __init__(self):
+                self.outputs = {}
+
+            def run(self, variant, step, compute, *inputs, **kwargs):
+                outputs = compute(*inputs)
+                buffers = self.outputs.setdefault(variant, tuple(t.clone() for t in outputs))
+                for target, source in zip(buffers, outputs, strict=True):
+                    target.copy_(source)
+                return buffers
+
+        graphs = DecodeGraphs()
+        states.clear()
+        # Two requests can reuse a phase's graph output before either one
+        # consumes its saved state. They must retain independent activations.
+        phases = ((LoopOp.PRELUDE, 0), (LoopOp.CORE, 0), (LoopOp.CORE, 1), (LoopOp.CODA, 1))
+        for op, depth in phases:
+            for index, name in enumerate(("a", "b")):
+                span = LoopSpan(name, int(positions[index]), 1, depth)
+                actual = run(op, (span,), [index], graphs=graphs)
+                if op is LoopOp.CODA:
+                    torch.testing.assert_close(actual, expected[index : index + 1])
+        assert len(graphs.outputs) == 4
         assert states == {"a": {}, "b": {}}

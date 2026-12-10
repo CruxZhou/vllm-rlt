@@ -5,6 +5,7 @@ from collections.abc import Iterable
 import torch
 from torch import nn
 from torch.nn import functional as F
+from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -22,10 +23,14 @@ from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 
 from vllm_rlt.core.loop_types import LoopOp
 from vllm_rlt.models import sensenova_mhc_kernels
+from vllm_rlt.worker.cuda_graph import DecodeOnlyLoopGraphCapture
 from vllm_rlt.worker.loop_execution import loop_execution
 
 
 class _SenseNovaModelState(MambaHybridModelState):
+    def create_loop_graph_capture(self, runner, *, has_prefill_shapes):
+        return DecodeOnlyLoopGraphCapture()
+
     def prepare_attn(
         self, input_batch, cudagraph_mode, block_tables, slot_mappings, *args, **kwargs
     ):
@@ -186,6 +191,7 @@ class _SenseNovaDecoder(nn.Module):
 
 class LoopSenseNovaForConditionalGeneration(nn.Module, HasInnerState, IsHybrid, SupportsMRoPE):
     rlt_loop_ops = True
+    rlt_pad_decode_graphs = False
     # vLLM's Qwen3.5 contracts for recurrent state and text M-RoPE positions.
     get_mamba_state_dtype_from_config = Qwen3_5ForCausalLMBase.get_mamba_state_dtype_from_config
     get_mamba_state_shape_from_config = Qwen3_5ForCausalLMBase.get_mamba_state_shape_from_config
@@ -216,8 +222,13 @@ class LoopSenseNovaForConditionalGeneration(nn.Module, HasInnerState, IsHybrid, 
 
     def forward(self, input_ids, positions, intermediate_tensors=None, inputs_embeds=None):
         step = loop_execution.get()
-        if step is None or step.op is LoopOp.PRELUDE:
+        if step is None:
             hidden = self.embed_input_ids(input_ids) if inputs_embeds is None else inputs_embeds
+            return self._run_layers(0, len(self.model.layers), hidden, None, positions)[0]
+
+        embed = step.op is LoopOp.PRELUDE and inputs_embeds is None
+        if step.op is LoopOp.PRELUDE:
+            hidden = input_ids if embed else inputs_embeds
             residual = None
         else:
             states = [
@@ -232,21 +243,16 @@ class LoopSenseNovaForConditionalGeneration(nn.Module, HasInnerState, IsHybrid, 
                     None if states[0][1] is None else torch.cat([state[1] for state in states])
                 )
 
-        coda = step is None or step.op is LoopOp.CODA
-        if coda:
-            start = 0 if step is None else self.coda_start
-            end = len(self.model.layers)
+        if step.op is LoopOp.CODA:
+            start, end = self.coda_start, len(self.model.layers)
         elif step.op is LoopOp.PRELUDE:
             start, end = 0, self.core_start
         else:
-            # The runner groups CORE forwards by depth for this adapter.
             start = self.core_start + step.ordered_spans[0].depth * self.core_size
             end = start + self.core_size
-        hidden, residual = self.model.run_layers(start, end, hidden, residual, positions)
-        if coda:
-            if residual is None:
-                return self.model.norm(hidden)
-            return self.model.norm(hidden, residual)[0]
+        hidden, residual = self._run_step(step, start, end, embed, hidden, residual, positions)
+        if step.op is LoopOp.CODA:
+            return hidden
 
         offset = 0
         for span in step.ordered_spans:
@@ -257,6 +263,50 @@ class LoopSenseNovaForConditionalGeneration(nn.Module, HasInnerState, IsHybrid, 
             )
             offset = stop
         return hidden
+
+    def _run_layers(self, start, end, hidden, residual, positions):
+        hidden, residual = self.model.run_layers(start, end, hidden, residual, positions)
+        if end == len(self.model.layers):
+            if residual is None:
+                return self.model.norm(hidden), None
+            return self.model.norm(hidden, residual)[0], None
+        return hidden, residual
+
+    def _run_step(self, step, start, end, embed, hidden, residual, positions):
+        graphs = step.cudagraph_manager
+        if graphs is not None and (
+            (graphs.warming_up and graphs.mode_for(step) is CUDAGraphMode.FULL)
+            or (step.is_uniform_decode and hidden.shape[0] in graphs.full_decode_sizes)
+        ):
+
+            def compute(stack, residual, _bank, positions):
+                hidden = stack[0]
+                if embed:
+                    hidden = self.embed_input_ids(hidden)
+                hidden, residual = self._run_layers(start, end, hidden, residual, positions)
+                return (hidden,) if residual is None else (hidden, residual)
+
+            outputs = graphs.run(
+                (step.op, start, end, embed),
+                step,
+                compute,
+                hidden.unsqueeze(0),
+                residual,
+                None,
+                positions,
+                mode=CUDAGraphMode.FULL,
+                stack_input_blocks=1,
+                stack_output_blocks=0,
+            )
+            if step.op is not LoopOp.CODA:
+                # A later replay of this stage can overwrite its output before
+                # the scheduler advances these requests to the next stage.
+                outputs = tuple(output.clone() for output in outputs)
+            return outputs[0], outputs[1] if len(outputs) > 1 else None
+
+        if embed:
+            hidden = self.embed_input_ids(hidden)
+        return self._run_layers(start, end, hidden, residual, positions)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         mapper = WeightsMapper(

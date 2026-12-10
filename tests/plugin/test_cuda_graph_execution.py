@@ -328,10 +328,17 @@ def test_piecewise_capture_matches_native_dummy_rows(monkeypatch, has_outer_ops)
         assert (requests, tokens, max_query_len) == (2, 11, 6)
         return SimpleNamespace(attn_metadata=None, slot_mappings=None)
 
+    positions = torch.zeros((3, 11))
+
+    def dummy_inputs(requests, tokens):
+        assert (requests, tokens) == (2, 11)
+        return {"positions": positions}
+
     def model(**kwargs):
         step = loop_execution.get()
         assert [span.token_count for span in step.ordered_spans] == [5, 6]
         assert step.max_model_len == 32
+        assert kwargs["positions"] is positions
         calls.append(step.op)
 
     monkeypatch.setattr(loop_graph, "prepare_inputs_to_capture", capture_inputs)
@@ -345,7 +352,7 @@ def test_piecewise_capture_matches_native_dummy_rows(monkeypatch, has_outer_ops)
         get_model=lambda: model,
         input_buffers=inputs,
         vllm_config=None,
-        model_state=None,
+        model_state=SimpleNamespace(prepare_dummy_inputs=dummy_inputs),
         block_tables=None,
         attn_groups=None,
         kv_cache_config=None,
